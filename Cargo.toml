@@ -1,0 +1,19 @@
+[package]
+name = "datatrace"
+version = "0.1.0"
+edition = "2024"
+description = "Local Windows network counter diagnostic"
+publish = false
+default-run = "datatrace"
+
+[features]
+attribution = ["dep:windows"]
+
+[[bin]]
+name = "datatrace-attribution"
+path = "src/bin/datatrace-attribution.rs"
+required-features = ["attribution"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_System_Time"] }
+windows = { version = "0.62.2", optional = true, features = ["Foundation", "Networking_Connectivity", "Win32_System_WinRT"] }
