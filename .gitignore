@@ -1,5 +1,6 @@
 # Rust build output
 /target/
+/dist/
 **/*.rs.bk
 
 # Local configuration and credentials

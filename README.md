@@ -13,6 +13,16 @@ Phase 1 command-line diagnostic implemented, with a separate experimental applic
 
 The project name is **DataTrace**; the Rust package and executable name is `datatrace`. The workspace folder remains `network_guage`.
 
+## Desktop preview on the ui branch
+
+A native Windows desktop interface is available on the `ui` branch, written in Rust using Windows controls. It uses the supplied yellow-and-olive palette, SQLite usage history, a shared period selector defaulting to the last 24 hours, a live traffic chart, adapter selection, pause/resume, session reset, and a separate Windows application-usage table. Tauri and a browser runtime are not required.
+
+```powershell
+cargo run --locked --offline --features desktop --bin datatrace-desktop
+```
+
+For an optimized build, use `cargo build --release --locked --offline --features desktop --bin datatrace-desktop`. The executable is `target\release\datatrace-desktop.exe`, and the current portable copy is `dist\DataTrace.exe`. The earlier preview is preserved as `dist\legacy\DataTrace-preview.exe`. Build output is ignored by Git. See [DESKTOP.md](DESKTOP.md) for design, behaviour, and verification boundaries.
+
 ## First milestone
 
 The minimal Rust command-line diagnostic:
@@ -41,7 +51,7 @@ Replace `7` with an interface index from your own enumeration. If it disappears,
 
 The executable is `target\debug\datatrace.exe`. Use `cargo build --release --locked` for an optimized executable under `target\release`. The program does not initiate transfers, modify adapters, or persist usage history.
 
-The default adapter binary depends on Microsoft's low-level Rust Windows bindings (`windows-sys`) and `windows-link`. The optional `attribution` feature enables Microsoft's `windows` WinRT bindings for the separate experimental binary. No UI framework, database, or packet capture is included. Cargo may download dependencies on the first build; subsequent builds can use `--offline --locked`.
+The default adapter binary depends on Microsoft's low-level Rust Windows bindings (`windows-sys`) and `windows-link`. The optional `attribution` feature enables Microsoft's `windows` WinRT bindings for the separate experimental binary. The `desktop` feature adds native Windows controls and bundled SQLite history. No packet capture is included. Cargo may download dependencies on the first build; subsequent builds can use `--offline --locked`.
 
 ## Check the implementation
 
@@ -52,7 +62,7 @@ cargo test --locked --offline --features attribution
 
 Tests cover transfer deltas, counter resets, interface disappearance, read-failure recovery, identity changes, down states, long sampling gaps, clock reversal, and CLI validation. They do not replace reconnect, transfer, and sleep/resume tests on the target machine. See the manual plan in [VALIDATION.md](VALIDATION.md).
 
-Tauri, SQLite, and the dashboard remain later phases. Application attribution is evaluated separately from the validated adapter counters; see [ATTRIBUTION.md](ATTRIBUTION.md).
+Native desktop UI and SQLite history are now implemented on `ui`; Tauri is not required. Application attribution is evaluated separately from adapter measurements; see [ATTRIBUTION.md](ATTRIBUTION.md) and [DESKTOP.md](DESKTOP.md).
 
 ## Environment check
 

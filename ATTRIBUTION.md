@@ -77,7 +77,7 @@ All 13 automated tests passed (six adapter tests and seven attribution tests). A
 3. Repeat a frozen window after a delay using the Rust command's `--end` option to characterize late adjustments. Use the same hours, end timestamp, and profile for both queries. The PowerShell preflight always uses a moving window.
 4. Record missing IDs, aggregate discrepancies, attribution delay, and errors. Successful retrieval alone does not prove completeness, real-time accounting, or Windows Settings agreement.
 
-SQLite history and UI integration follow after the collectors' behaviour is documented. Application attribution remains experimental until the controlled comparisons are complete.
+The native desktop app now saves adapter measurements and OS report snapshots to SQLite; see [DESKTOP.md](DESKTOP.md). Application attribution remains experimental until the controlled comparisons are complete. Historical app snapshots are not summed across overlapping windows.
 
 ## Microsoft references
 

@@ -37,4 +37,4 @@ No adapter settings were changed, no device was suspended, and no controlled upl
 
 ## Next milestone
 
-Complete the outstanding device checks. Windows application attribution is now evaluated separately; see [ATTRIBUTION.md](ATTRIBUTION.md) for the preflight evidence and outstanding comparisons. Timestamped SQLite persistence and the desktop interface are later phases; adapter counters make no per-app claims.
+Complete the outstanding device checks. Windows application attribution is evaluated separately; see [ATTRIBUTION.md](ATTRIBUTION.md) for the preflight evidence and outstanding comparisons. Native desktop UI and timestamped SQLite persistence are now implemented on `ui`; see [DESKTOP.md](DESKTOP.md). Adapter counters make no per-app claims.

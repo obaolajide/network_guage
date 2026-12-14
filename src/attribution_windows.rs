@@ -1,4 +1,4 @@
-use crate::attribution::{Options, Record, csv_field};
+use crate::attribution::{csv_field, Options, Record};
 use crate::units::bytes;
 use std::{
     fs::OpenOptions,
@@ -11,7 +11,7 @@ use windows::{
     Networking::Connectivity::{
         DataUsageGranularity, NetworkInformation, NetworkUsageStates, TriStates,
     },
-    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
 };
 use windows_sys::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -79,7 +79,24 @@ fn utc(time: DateTime) -> io::Result<String> {
     ))
 }
 
-pub fn run(options: Options) -> io::Result<()> {
+pub struct Report {
+    pub profile_name: String,
+    pub adapter_guid: String,
+    pub start_utc: String,
+    pub end_utc: String,
+    pub records: Vec<Record>,
+    pub aggregate: io::Result<(u128, u128)>,
+}
+pub fn unix_millis_utc(value: i64) -> io::Result<String> {
+    let ticks = value
+        .checked_mul(10_000)
+        .and_then(|value| value.checked_add(EPOCH_TICKS))
+        .ok_or_else(|| io::Error::other("Timestamp overflow"))?;
+    utc(DateTime {
+        UniversalTime: ticks,
+    })
+}
+pub fn collect(options: &Options) -> io::Result<Report> {
     // SAFETY: initialize WinRT on the CLI thread; the guard balances successful calls.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(win_error)?;
     let _apartment = Apartment;
@@ -118,21 +135,14 @@ pub fn run(options: Options) -> io::Result<()> {
             "The requested window starts before the Unix epoch",
         ));
     }
-    let (start_utc, end_utc) = (utc(start)?, utc(end)?);
+    let (start_utc, end_utc) = (
+        unix_millis_utc((start.UniversalTime - EPOCH_TICKS) / 10_000)?,
+        unix_millis_utc((end.UniversalTime - EPOCH_TICKS) / 10_000)?,
+    );
     let states = NetworkUsageStates {
         Roaming: TriStates::DoNotCare,
         Shared: TriStates::DoNotCare,
     };
-    let mut output = io::BufWriter::new(io::stdout().lock());
-    writeln!(
-        output,
-        "DataTrace attribution experiment | source={SOURCE}\nquality={QUALITY}\nprofile={profile_name:?} | adapter_guid={adapter_guid}\nperiod_start_utc={start_utc} | period_end_utc={end_utc}"
-    )?;
-    writeln!(
-        output,
-        "Records describe OS accounting for the requested window; recent values can change.\nA bucket may identify an executable, package, service, or aggregate; it is not a live PID."
-    )?;
-    output.flush()?;
     let operation = profile
         .GetAttributedNetworkUsageAsync(start, end, states)
         .map_err(win_error)?;
@@ -163,34 +173,6 @@ pub fn run(options: Options) -> io::Result<()> {
         });
     }
     records.sort_by_key(|record| std::cmp::Reverse(record.total()));
-    if records.is_empty() {
-        writeln!(
-            output,
-            "status=empty | No attributed records returned; this does not prove zero traffic."
-        )?;
-    } else {
-        writeln!(output, "status=records-returned | count={}", records.len())?;
-    }
-    let (mut received, mut sent) = (0_u128, 0_u128);
-    for record in &records {
-        received += record.received as u128;
-        sent += record.sent as u128;
-        let (label, label_source) = record.label();
-        writeln!(
-            output,
-            "\n  label={label:?} | label_source={label_source}\n    attribution_id={:?}\n    rx={} | tx={}",
-            record.id,
-            bytes(record.received.into()),
-            bytes(record.sent.into())
-        )?;
-    }
-    writeln!(
-        output,
-        "\nAttributed sum: rx={} | tx={}",
-        bytes(received),
-        bytes(sent)
-    )?;
-    // Compare only OS sources with the same requested profile/window, never adapter lifetime totals.
     let aggregate: io::Result<(u128, u128)> = (|| {
         let operation = profile
             .GetNetworkUsageAsync(start, end, DataUsageGranularity::Total, states)
@@ -219,6 +201,63 @@ pub fn run(options: Options) -> io::Result<()> {
         }
         Ok((received, sent))
     })();
+    Ok(Report {
+        profile_name,
+        adapter_guid,
+        start_utc,
+        end_utc,
+        records,
+        aggregate,
+    })
+}
+
+pub fn run(options: Options) -> io::Result<()> {
+    let Report {
+        profile_name,
+        adapter_guid,
+        start_utc,
+        end_utc,
+        records,
+        aggregate,
+    } = collect(&options)?;
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    writeln!(
+        output,
+        "DataTrace attribution experiment | source={SOURCE}\nquality={QUALITY}\nprofile={profile_name:?} | adapter_guid={adapter_guid}\nperiod_start_utc={start_utc} | period_end_utc={end_utc}"
+    )?;
+    writeln!(
+        output,
+        "Records describe OS accounting for the requested window; recent values can change.\nA bucket may identify an executable, package, service, or aggregate; it is not a live PID."
+    )?;
+    output.flush()?;
+    if records.is_empty() {
+        writeln!(
+            output,
+            "status=empty | No attributed records returned; this does not prove zero traffic."
+        )?;
+    } else {
+        writeln!(output, "status=records-returned | count={}", records.len())?;
+    }
+    let (mut received, mut sent) = (0_u128, 0_u128);
+    for record in &records {
+        received += record.received as u128;
+        sent += record.sent as u128;
+        let (label, label_source) = record.label();
+        writeln!(
+            output,
+            "\n  label={label:?} | label_source={label_source}\n    attribution_id={:?}\n    rx={} | tx={}",
+            record.id,
+            bytes(record.received.into()),
+            bytes(record.sent.into())
+        )?;
+    }
+    writeln!(
+        output,
+        "\nAttributed sum: rx={} | tx={}",
+        bytes(received),
+        bytes(sent)
+    )?;
+    // Compare only OS sources with the same requested profile/window, never adapter lifetime totals.
     match aggregate {
         Ok((total_rx, total_tx)) => {
             writeln!(
