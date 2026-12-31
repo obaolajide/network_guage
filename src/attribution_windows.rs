@@ -1,4 +1,4 @@
-use crate::attribution::{csv_field, Options, Record};
+use crate::attribution::{Options, Record, csv_field};
 use crate::units::bytes;
 use std::{
     fs::OpenOptions,
@@ -11,7 +11,7 @@ use windows::{
     Networking::Connectivity::{
         DataUsageGranularity, NetworkInformation, NetworkUsageStates, TriStates,
     },
-    Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
 };
 use windows_sys::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -97,10 +97,41 @@ pub fn unix_millis_utc(value: i64) -> io::Result<String> {
     })
 }
 pub fn collect(options: &Options) -> io::Result<Report> {
+    collect_range(options, None, None)
+}
+
+fn collect_range(
+    options: &Options,
+    interval: Option<(i64, i64)>,
+    scope: Option<(&str, Option<&str>)>,
+) -> io::Result<Report> {
     // SAFETY: initialize WinRT on the CLI thread; the guard balances successful calls.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(win_error)?;
     let _apartment = Apartment;
-    let profile = NetworkInformation::GetInternetConnectionProfile().map_err(win_error)?;
+    let profile = if let Some((guid, ssid)) = scope {
+        let profiles = NetworkInformation::GetConnectionProfiles().map_err(win_error)?;
+        profiles
+            .into_iter()
+            .find(|profile| {
+                profile
+                    .NetworkAdapter()
+                    .and_then(|adapter| adapter.NetworkAdapterId())
+                    .is_ok_and(|id| format!("{id:?}").eq_ignore_ascii_case(guid))
+                    && ssid.is_none_or(|ssid| {
+                        profile
+                            .WlanConnectionProfileDetails()
+                            .and_then(|details| details.GetConnectedSsid())
+                            .is_ok_and(|name| name.to_string() == ssid)
+                    })
+            })
+            .ok_or_else(|| {
+                io::Error::other(
+                    "Selected session network is unavailable; no other connection substituted",
+                )
+            })?
+    } else {
+        NetworkInformation::GetInternetConnectionProfile().map_err(win_error)?
+    };
     let profile_name = profile.ProfileName().map_err(win_error)?.to_string();
     let adapter_guid = profile
         .NetworkAdapter()
@@ -116,9 +147,12 @@ pub fn collect(options: &Options) -> io::Result<Report> {
             .checked_add(ticks)
             .ok_or_else(|| io::Error::other("Time overflow"))?,
     };
-    let end = match options.end_utc.as_deref() {
-        Some(value) => parse_utc(value)?,
-        None => current,
+    let end = match interval {
+        Some((_, end)) => parse_utc(&unix_millis_utc(end)?)?,
+        None => match options.end_utc.as_deref() {
+            Some(value) => parse_utc(value)?,
+            None => current,
+        },
     };
     if end.UniversalTime > current.UniversalTime {
         return Err(io::Error::new(
@@ -126,9 +160,19 @@ pub fn collect(options: &Options) -> io::Result<Report> {
             "The requested window ends in the future",
         ));
     }
-    let start = DateTime {
-        UniversalTime: end.UniversalTime - i64::from(options.hours) * 3600 * 10_000_000,
+    let start = if let Some((start, _)) = interval {
+        parse_utc(&unix_millis_utc(start)?)?
+    } else {
+        DateTime {
+            UniversalTime: end.UniversalTime - i64::from(options.hours) * 3600 * 10_000_000,
+        }
     };
+    if start.UniversalTime >= end.UniversalTime {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Usage window must have a positive duration",
+        ));
+    }
     if start.UniversalTime < EPOCH_TICKS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -172,7 +216,7 @@ pub fn collect(options: &Options) -> io::Result<Report> {
             sent: usage.BytesSent().map_err(win_error)?,
         });
     }
-    records.sort_by_key(|record| std::cmp::Reverse(record.total()));
+    crate::attribution::sort_records(&mut records);
     let aggregate: io::Result<(u128, u128)> = (|| {
         let operation = profile
             .GetNetworkUsageAsync(start, end, DataUsageGranularity::Total, states)
@@ -209,6 +253,110 @@ pub fn collect(options: &Options) -> io::Result<Report> {
         records,
         aggregate,
     })
+}
+
+/// Query disjoint measured session windows; never subtract overlapping rolling
+/// historical reports, use a whole-day fallback, or include paused/gap traffic.
+pub fn collect_session(
+    intervals: &[(i64, i64)],
+    guid: &str,
+    ssid: Option<&str>,
+    timeout: Duration,
+) -> io::Result<Report> {
+    validate_session_intervals(intervals)?;
+    let started = Instant::now();
+    let mut reports = Vec::new();
+    for interval in intervals {
+        let remaining = timeout
+            .checked_sub(started.elapsed())
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "Session app query timed out")
+            })?;
+        reports.push(collect_range(
+            &Options {
+                hours: 0,
+                timeout: remaining / 2,
+                csv: None,
+                end_utc: None,
+            },
+            Some(*interval),
+            Some((guid, ssid)),
+        )?);
+    }
+    merge_session_reports(reports)
+}
+
+fn validate_session_intervals(intervals: &[(i64, i64)]) -> io::Result<()> {
+    if intervals.is_empty()
+        || intervals
+            .iter()
+            .any(|(start, end)| *start < 0 || start >= end)
+        || intervals.windows(2).any(|pair| pair[0].1 > pair[1].0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Session windows must be nonempty, ordered and non-overlapping",
+        ));
+    }
+    Ok(())
+}
+
+fn merge_session_reports(reports: Vec<Report>) -> io::Result<Report> {
+    let mut iter = reports.into_iter();
+    let mut merged = iter
+        .next()
+        .ok_or_else(|| io::Error::other("No measured session intervals yet"))?;
+    let mut records = std::collections::BTreeMap::new();
+    for report in std::iter::once(Report {
+        profile_name: merged.profile_name.clone(),
+        adapter_guid: merged.adapter_guid.clone(),
+        start_utc: merged.start_utc.clone(),
+        end_utc: merged.end_utc.clone(),
+        records: std::mem::take(&mut merged.records),
+        aggregate: std::mem::replace(&mut merged.aggregate, Ok((0, 0))),
+    })
+    .chain(iter)
+    {
+        if !report
+            .adapter_guid
+            .eq_ignore_ascii_case(&merged.adapter_guid)
+            || report.profile_name != merged.profile_name
+        {
+            return Err(io::Error::other(
+                "Session connection changed during app query; refresh to retry",
+            ));
+        }
+        merged.end_utc = report.end_utc;
+        merged.aggregate = match (merged.aggregate, report.aggregate) {
+            (Ok((rx, tx)), Ok((next_rx, next_tx))) => Ok((rx + next_rx, tx + next_tx)),
+            _ => Err(io::Error::other(
+                "OS aggregate unavailable for one or more session intervals",
+            )),
+        };
+        for row in report.records {
+            let total: &mut Record = records.entry(row.id.clone()).or_insert_with(|| Record {
+                id: row.id,
+                os_name: row.os_name.clone(),
+                received: 0,
+                sent: 0,
+            });
+            if !row.os_name.trim().is_empty() {
+                total.os_name = row.os_name;
+            }
+            total.received = total
+                .received
+                .checked_add(row.received)
+                .ok_or_else(|| io::Error::other("Session received-byte overflow"))?;
+            total.sent = total
+                .sent
+                .checked_add(row.sent)
+                .ok_or_else(|| io::Error::other("Session sent-byte overflow"))?;
+        }
+    }
+    merged.records = records.into_values().collect();
+    crate::attribution::sort_records(&mut merged.records);
+    Ok(merged)
 }
 
 pub fn run(options: Options) -> io::Result<()> {
@@ -369,6 +517,63 @@ fn parse_utc(value: &str) -> io::Result<DateTime> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    #[test]
+    fn session_windows_reject_overlap_empty_and_reversed_ranges() {
+        assert!(validate_session_intervals(&[(1000, 2000), (3000, 4000)]).is_ok());
+        for windows in [
+            vec![],
+            vec![(1000, 1000)],
+            vec![(2000, 1000)],
+            vec![(1000, 3000), (2000, 4000)],
+        ] {
+            assert!(validate_session_intervals(&windows).is_err());
+        }
+    }
+    #[test]
+    fn disjoint_session_reports_merge_app_identities_and_sort_by_combined_usage() {
+        let row = |id: &str, rx, tx| Record {
+            id: id.into(),
+            os_name: String::new(),
+            received: rx,
+            sent: tx,
+        };
+        let report = |end: &str, records, aggregate| Report {
+            profile_name: "Home".into(),
+            adapter_guid: "a".into(),
+            start_utc: "start".into(),
+            end_utc: end.into(),
+            records,
+            aggregate,
+        };
+        let merged = merge_session_reports(vec![
+            report(
+                "first",
+                vec![row("brave", 10, 20), row("other", 25, 0)],
+                Ok((35, 20)),
+            ),
+            report(
+                "last",
+                vec![row("brave", 30, 40), row("other", 1, 1)],
+                Ok((31, 41)),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(merged.records.len(), 2);
+        assert_eq!(merged.records[0].id, "brave");
+        assert_eq!(
+            (merged.records[0].received, merged.records[0].sent),
+            (40, 60)
+        );
+        assert_eq!(merged.aggregate.unwrap(), (66, 61));
+        assert_eq!(merged.end_utc, "last");
+        let mut changed = report("other", vec![], Ok((0, 0)));
+        changed.profile_name = "Work".into();
+        assert!(merge_session_reports(vec![report("first", vec![], Ok((0, 0))), changed]).is_err());
+        let mut unavailable = report("first", vec![], Err(io::Error::other("No OS aggregate")));
+        unavailable =
+            merge_session_reports(vec![unavailable, report("last", vec![], Ok((2, 3)))]).unwrap();
+        assert!(unavailable.aggregate.is_err());
+    }
     #[test]
     fn fixed_utc_windows_round_trip_and_reject_impossible_dates() {
         let text = "2026-11-09T19:38:04.123Z";

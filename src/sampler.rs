@@ -10,6 +10,7 @@ pub struct Adapter {
     pub guid: String,
     pub index: u32,
     pub name: String,
+    pub wifi_ssid: Option<String>,
     pub description: String,
     pub kind: &'static str,
     pub state: &'static str,
@@ -17,6 +18,35 @@ pub struct Adapter {
     pub default_route: &'static str,
     pub received: u64,
     pub sent: u64,
+}
+
+impl Adapter {
+    pub fn history_key(&self) -> String {
+        match &self.wifi_ssid {
+            Some(ssid) => format!(
+                "wifi:{}",
+                ssid.as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            ),
+            None if self.kind == "Wi-Fi" => format!("unknown-wifi:{}", self.guid.to_lowercase()),
+            None => self.guid.to_lowercase(),
+        }
+    }
+    #[cfg(feature = "desktop")]
+    pub fn history_name(&self) -> String {
+        self.wifi_ssid
+            .as_ref()
+            .map(|ssid| format!("Wi-Fi · {ssid}"))
+            .unwrap_or_else(|| {
+                if self.kind == "Wi-Fi" {
+                    format!("{} · network name unavailable", self.name)
+                } else {
+                    self.name.clone()
+                }
+            })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,6 +80,7 @@ impl fmt::Display for Measurement {
 
 struct Previous {
     guid: String,
+    network: String,
     index: u32,
     up: bool,
     received: u64,
@@ -99,6 +130,9 @@ impl Tracker {
                 if old.guid != row.guid || old.index != row.index {
                     return Measurement::Baseline("identity-changed");
                 }
+                if old.network != row.history_key() {
+                    return Measurement::Baseline("network-changed");
+                }
                 if !row.up || !old.up {
                     return Measurement::Baseline("interface-not-continuously-up");
                 }
@@ -126,6 +160,7 @@ impl Tracker {
                     row.id,
                     Previous {
                         guid: row.guid.clone(),
+                        network: row.history_key(),
                         index: row.index,
                         up: row.up,
                         received: row.received,
@@ -148,6 +183,7 @@ mod tests {
             guid: "test-guid".into(),
             index: 7,
             name: "Wi-Fi".into(),
+            wifi_ssid: None,
             description: "test".into(),
             kind: "Wi-Fi",
             state: "up",
@@ -160,6 +196,31 @@ mod tests {
     fn sample(tracker: &mut Tracker, row: Adapter, t: Instant, w: SystemTime) -> Measurement {
         tracker.observe(&[row], t, w).remove(0)
     }
+    #[test]
+    fn changing_wifi_on_same_adapter_discards_the_transition_interval() {
+        let mut tracker = Tracker::new(Duration::from_secs(2));
+        let (t, w) = (Instant::now(), SystemTime::now());
+        let dt = Duration::from_secs(2);
+        let mut home = row(100, 0);
+        home.wifi_ssid = Some("Home".into());
+        sample(&mut tracker, home.clone(), t, w);
+        let mut work = row(10000, 0);
+        work.wifi_ssid = Some("Work".into());
+        assert_eq!(
+            sample(&mut tracker, work.clone(), t + dt, w + dt),
+            Measurement::Baseline("network-changed")
+        );
+        work.received += 25;
+        assert!(matches!(
+            sample(&mut tracker, work, t + dt * 2, w + dt * 2),
+            Measurement::Delta { received: 25, .. }
+        ));
+        assert_eq!(
+            sample(&mut tracker, home, t + dt * 3, w + dt * 3),
+            Measurement::Baseline("network-changed")
+        );
+    }
+
     #[test]
     fn measures_transfer_and_handles_counter_reset_without_underflow() {
         let mut tracker = Tracker::new(Duration::from_secs(3));

@@ -5,14 +5,17 @@ use crate::{
     attribution_windows::Report,
     sampler::{Adapter, Measurement},
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const RETENTION_MS: i64 = 7 * 24 * 3600 * 1000;
+// The collector and attribution worker may open the database at the same time.
+static SCHEMA_LOCK: Mutex<()> = Mutex::new(());
 pub const PERIODS: [(u32, &str); 4] = [
     (0, "This session"),
     (1, "Last hour"),
@@ -72,6 +75,9 @@ pub struct Store {
 }
 impl Store {
     pub fn open(path: &Path) -> io::Result<Self> {
+        let _schema_guard = SCHEMA_LOCK
+            .lock()
+            .map_err(|_| io::Error::other("History initialization lock failed"))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -82,10 +88,16 @@ impl Store {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_error)?;
-        if version > 1 {
+        if version > 2 {
             return Err(io::Error::other(
                 "History database was created by a newer DataTrace version",
             ));
+        }
+        if version == 2 {
+            connection
+                .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
+                .map_err(db_error)?;
+            return Ok(Self { connection });
         }
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
             BEGIN;
@@ -110,7 +122,18 @@ impl Store {
               report_id INTEGER NOT NULL REFERENCES app_reports(id) ON DELETE CASCADE,
               app_id TEXT NOT NULL, os_name TEXT NOT NULL, received TEXT NOT NULL, sent TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS app_record_report ON app_records(report_id);
-            PRAGMA user_version=1; COMMIT;").map_err(db_error)?;
+            COMMIT;").map_err(db_error)?;
+        if version < 2 {
+            connection.execute_batch("BEGIN;
+                ALTER TABLE adapter_samples ADD COLUMN network_key TEXT NOT NULL DEFAULT '';
+                ALTER TABLE adapter_samples ADD COLUMN network_name TEXT NOT NULL DEFAULT '';
+                ALTER TABLE usage_intervals ADD COLUMN network_key TEXT NOT NULL DEFAULT '';
+                ALTER TABLE usage_intervals ADD COLUMN network_name TEXT NOT NULL DEFAULT '';
+                UPDATE adapter_samples SET network_key=guid, network_name=name || ' · older history (network unknown)';
+                UPDATE usage_intervals SET network_key=guid, network_name=name || ' · older history (network unknown)';
+                CREATE INDEX interval_network_time ON usage_intervals(network_key,end_ms);
+                PRAGMA user_version=2; COMMIT;").map_err(db_error)?;
+        }
         Ok(Self { connection })
     }
 
@@ -130,14 +153,14 @@ impl Store {
                 Measurement::Baseline(reason) => *reason,
                 _ => "interface-measured",
             };
-            tx.execute("INSERT INTO adapter_samples(timestamp_ms,guid,luid,name,received_total,sent_total,quality) VALUES(?,?,?,?,?,?,?)",
-                params![end, row.guid.to_lowercase(), row.id.to_string(), row.name, row.received.to_string(), row.sent.to_string(), quality]).map_err(db_error)?;
+            tx.execute("INSERT INTO adapter_samples(timestamp_ms,guid,luid,name,received_total,sent_total,quality,network_key,network_name) VALUES(?,?,?,?,?,?,?,?,?)",
+                params![end, row.guid.to_lowercase(), row.id.to_string(), row.name, row.received.to_string(), row.sent.to_string(), quality,row.history_key(),row.history_name()]).map_err(db_error)?;
             if let Measurement::Delta { received, sent, .. } = value {
                 let start = start
                     .filter(|start| *start < end)
                     .ok_or_else(|| io::Error::other("Invalid interval boundaries"))?;
-                tx.execute("INSERT INTO usage_intervals(start_ms,end_ms,guid,name,received,sent) VALUES(?,?,?,?,?,?)",
-                    params![start,end,row.guid.to_lowercase(),row.name,number(*received)?,number(*sent)?]).map_err(db_error)?;
+                tx.execute("INSERT INTO usage_intervals(start_ms,end_ms,guid,name,received,sent,network_key,network_name) VALUES(?,?,?,?,?,?,?,?)",
+                    params![start,end,row.guid.to_lowercase(),row.name,number(*received)?,number(*sent)?,row.history_key(),row.history_name()]).map_err(db_error)?;
             }
         }
         tx.commit().map_err(db_error)
@@ -146,12 +169,20 @@ impl Store {
     pub fn latest_adapter(&self) -> io::Result<Option<(String, String)>> {
         self.connection
             .query_row(
-                "SELECT guid,name FROM adapter_samples ORDER BY timestamp_ms DESC,id DESC LIMIT 1",
+                "SELECT network_key,network_name FROM adapter_samples ORDER BY timestamp_ms DESC,id DESC LIMIT 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(db_error)
+    }
+
+    pub fn networks(&self) -> io::Result<Vec<(String, String)>> {
+        let mut stmt = self.connection.prepare("SELECT network_key,network_name FROM adapter_samples GROUP BY network_key ORDER BY MAX(timestamp_ms) DESC,network_key").map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
     }
 
     pub fn summary(&self, guid: &str, name: &str, hours: u32, now: i64) -> io::Result<Summary> {
@@ -163,7 +194,7 @@ impl Store {
             ..Summary::default()
         };
         // Sum integers in Rust to retain u128 totals rather than SQLite floating-point sums.
-        let mut stmt = self.connection.prepare("SELECT start_ms,end_ms,received,sent FROM usage_intervals WHERE guid=? AND start_ms>=? AND end_ms<=? ORDER BY end_ms").map_err(db_error)?;
+        let mut stmt = self.connection.prepare("SELECT start_ms,end_ms,received,sent FROM usage_intervals WHERE network_key=? AND start_ms>=? AND end_ms<=? ORDER BY end_ms").map_err(db_error)?;
         let rows = stmt
             .query_map(params![guid.to_lowercase(), cutoff, now], |row| {
                 Ok((
@@ -297,9 +328,10 @@ mod tests {
                 elapsed: Duration::from_secs(2),
             },
         ];
-        assert!(db
-            .record(&[row("a"), row("b")], &values, Some(1000), 3000)
-            .is_err());
+        assert!(
+            db.record(&[row("a"), row("b")], &values, Some(1000), 3000)
+                .is_err()
+        );
         let count: i64 = db
             .connection
             .query_row("SELECT count(*) FROM adapter_samples", [], |row| row.get(0))
@@ -315,6 +347,7 @@ mod tests {
             guid: guid.into(),
             index: 1,
             name: "Wi-Fi".into(),
+            wifi_ssid: None,
             description: String::new(),
             kind: "Wi-Fi",
             state: "up",
@@ -349,12 +382,19 @@ mod tests {
             .unwrap();
         drop(db);
         let db = Store::open(&path).unwrap();
-        let summary = db.summary("a", "Wi-Fi", 24, 4000).unwrap();
+        let summary = db
+            .summary(&row("a").history_key(), "Wi-Fi", 24, 4000)
+            .unwrap();
         assert_eq!(
             (summary.received, summary.sent, summary.intervals),
             (42, 8, 1)
         );
-        assert_eq!(db.summary("a", "Wi-Fi", 1, 3_603_000).unwrap().intervals, 0);
+        assert_eq!(
+            db.summary(&row("a").history_key(), "Wi-Fi", 1, 3_603_000)
+                .unwrap()
+                .intervals,
+            0
+        );
         let raw: String = db
             .connection
             .query_row(
@@ -367,6 +407,111 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(path);
     }
+    #[test]
+    fn opening_current_schema_does_not_compete_with_an_active_writer() {
+        let (db, path) = database();
+        db.connection.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let reader = Store::open(&path).unwrap();
+        assert!(reader.networks().unwrap().is_empty());
+        db.connection.execute_batch("ROLLBACK;").unwrap();
+        drop(reader);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn wifi_networks_stay_separate_across_restarts_and_adapters() {
+        let (mut db, path) = database();
+        let mut home = row("a");
+        home.wifi_ssid = Some("Home".into());
+        let mut work = home.clone();
+        work.wifi_ssid = Some("Work".into());
+        let mut other_adapter = home.clone();
+        other_adapter.guid = "b".into();
+        let delta = || Measurement::Delta {
+            received: 42,
+            sent: 8,
+            elapsed: Duration::from_secs(2),
+        };
+        db.record(&[home.clone()], &[delta()], Some(1000), 3000)
+            .unwrap();
+        db.record(&[work.clone()], &[delta()], Some(3000), 5000)
+            .unwrap();
+        db.record(&[other_adapter], &[delta()], Some(5000), 7000)
+            .unwrap();
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        let home_summary = db
+            .summary(&home.history_key(), &home.history_name(), 24, 8000)
+            .unwrap();
+        assert_eq!(
+            (
+                home_summary.received,
+                home_summary.sent,
+                home_summary.intervals
+            ),
+            (84, 16, 2)
+        );
+        assert_eq!(
+            db.summary(&work.history_key(), &work.history_name(), 24, 8000)
+                .unwrap()
+                .received,
+            42
+        );
+        assert_eq!(db.networks().unwrap().len(), 2);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn version_one_migrates_without_assigning_old_traffic_to_a_wifi() {
+        let path = std::env::temp_dir().join(format!(
+            "datatrace-v1-{}-{}.sqlite3",
+            std::process::id(),
+            millis(SystemTime::now()).unwrap()
+        ));
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("CREATE TABLE adapter_samples (
+            id INTEGER PRIMARY KEY, timestamp_ms INTEGER NOT NULL, guid TEXT NOT NULL,
+            luid TEXT NOT NULL, name TEXT NOT NULL, received_total TEXT NOT NULL, sent_total TEXT NOT NULL,
+            quality TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'GetIfTable2');
+            CREATE TABLE usage_intervals (
+            id INTEGER PRIMARY KEY, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+            guid TEXT NOT NULL, name TEXT NOT NULL, received INTEGER NOT NULL, sent INTEGER NOT NULL,
+            source TEXT NOT NULL DEFAULT 'GetIfTable2', quality TEXT NOT NULL DEFAULT 'interface-measured');
+            INSERT INTO adapter_samples(timestamp_ms,guid,luid,name,received_total,sent_total,quality) VALUES(3000,'a','1','Wi-Fi','100','20','interface-measured');
+            INSERT INTO usage_intervals(start_ms,end_ms,guid,name,received,sent) VALUES(1000,3000,'a','Wi-Fi',42,8);
+            PRAGMA user_version=1;").unwrap();
+        drop(old);
+        let mut db = Store::open(&path).unwrap();
+        assert_eq!(db.summary("a", "old", 24, 4000).unwrap().received, 42);
+        assert!(db.networks().unwrap()[0].1.contains("older history"));
+        let mut home = row("a");
+        home.wifi_ssid = Some("Home".into());
+        db.record(
+            &[home.clone()],
+            &[Measurement::Delta {
+                received: 5,
+                sent: 1,
+                elapsed: Duration::from_secs(2),
+            }],
+            Some(3000),
+            5000,
+        )
+        .unwrap();
+        assert_eq!(
+            db.summary(&home.history_key(), "Home", 24, 6000)
+                .unwrap()
+                .received,
+            5
+        );
+        drop(db);
+        let db = Store::open(&path).unwrap();
+        assert_eq!(db.networks().unwrap().len(), 2);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn overlapping_app_reports_remain_snapshots_and_clear_and_retention_work() {
         let (mut db, path) = database();

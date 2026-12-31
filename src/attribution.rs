@@ -77,6 +77,10 @@ pub struct Record {
     pub sent: u64,
 }
 
+pub fn sort_records(records: &mut [Record]) {
+    records.sort_by(|a, b| b.total().cmp(&a.total()).then_with(|| a.id.cmp(&b.id)));
+}
+
 impl Record {
     pub fn label(&self) -> (&str, &'static str) {
         if !self.os_name.trim().is_empty() {
@@ -104,6 +108,27 @@ pub fn csv_field(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ranks_combined_download_and_upload_descending_with_stable_ties() {
+        let row = |id: &str, rx, tx| Record {
+            id: id.into(),
+            os_name: String::new(),
+            received: rx,
+            sent: tx,
+        };
+        let mut rows = vec![
+            row("small", 3, 2),
+            row("brave", 80, 50),
+            row("download", 100, 0),
+            row("a-tie", 50, 50),
+            row("large", u64::MAX, u64::MAX),
+        ];
+        sort_records(&mut rows);
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["large", "brave", "a-tie", "download", "small"]
+        );
+    }
     #[test]
     fn fixed_windows_require_explicit_utc_and_safe_ascii_boundaries() {
         for value in ["2026-11-09T19:38:04Z", "2026-11-09T19:38:04.123Z"] {

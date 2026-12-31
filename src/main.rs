@@ -75,6 +75,8 @@ fn run(_: Options) -> io::Result<()> {
 
 #[cfg(windows)]
 fn run(options: Options) -> io::Result<()> {
+    #[cfg(feature = "desktop")]
+    let _runtime = windows::initialize_runtime()?;
     use std::time::{Instant, SystemTime};
     let mut output = io::BufWriter::new(io::stdout().lock());
     writeln!(

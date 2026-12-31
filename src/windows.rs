@@ -23,6 +23,28 @@ pub struct Snapshot {
     pub route_warning: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
+pub struct Runtime(std::marker::PhantomData<*mut ()>);
+#[cfg(feature = "desktop")]
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // SAFETY: the non-Send guard balances initialization on its own thread.
+        unsafe { windows::Win32::System::WinRT::RoUninitialize() };
+    }
+}
+#[cfg(feature = "desktop")]
+pub fn initialize_runtime() -> io::Result<Runtime> {
+    // Keep the MTA alive for the application lifetime: Windows bindings cache
+    // agile activation factories across individual Wi-Fi and attribution calls.
+    unsafe {
+        windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+        )
+    }
+    .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(Runtime(std::marker::PhantomData))
+}
+
 fn api_error(api: &str, code: u32) -> io::Error {
     io::Error::other(format!(
         "{api}: {} (Windows error {code})",
@@ -69,6 +91,8 @@ fn default_routes() -> io::Result<(HashSet<u32>, HashSet<u32>)> {
 }
 
 pub fn snapshot() -> io::Result<Snapshot> {
+    #[cfg(feature = "desktop")]
+    let wifi = connected_wifi().unwrap_or_default();
     let routes = default_routes();
     let route_warning = routes.as_ref().err().map(ToString::to_string);
     let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
@@ -135,6 +159,30 @@ pub fn snapshot() -> io::Result<Snapshot> {
             ),
             index: row.InterfaceIndex,
             name: utf16(&row.Alias),
+            wifi_ssid: {
+                #[cfg(feature = "desktop")]
+                {
+                    wifi.get(&format!(
+                        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                        guid.data1,
+                        guid.data2,
+                        guid.data3,
+                        guid.data4[0],
+                        guid.data4[1],
+                        guid.data4[2],
+                        guid.data4[3],
+                        guid.data4[4],
+                        guid.data4[5],
+                        guid.data4[6],
+                        guid.data4[7]
+                    ))
+                    .cloned()
+                }
+                #[cfg(not(feature = "desktop"))]
+                {
+                    None
+                }
+            },
             description: utf16(&row.Description),
             kind: match row.Type {
                 6 => "Ethernet",
@@ -156,6 +204,44 @@ pub fn snapshot() -> io::Result<Snapshot> {
         adapters,
         route_warning,
     })
+}
+
+// SSID-only API: no scan, BSSID collection, or location permission request.
+#[cfg(feature = "desktop")]
+fn connected_wifi() -> windows::core::Result<std::collections::HashMap<String, String>> {
+    use windows::{
+        Networking::Connectivity::NetworkInformation,
+        Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    };
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { RoUninitialize() };
+        }
+    }
+    // SAFETY: initialized and balanced on this calling thread.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
+    let _apartment = Apartment;
+    let mut result = std::collections::HashMap::new();
+    for profile in NetworkInformation::GetConnectionProfiles()? {
+        if !profile.IsWlanConnectionProfile().unwrap_or(false) {
+            continue;
+        }
+        let connection = (|| -> windows::core::Result<_> {
+            let id = profile.NetworkAdapter()?.NetworkAdapterId()?;
+            let ssid = profile
+                .WlanConnectionProfileDetails()?
+                .GetConnectedSsid()?
+                .to_string();
+            Ok((format!("{id:?}").to_lowercase(), ssid))
+        })();
+        if let Ok((id, ssid)) = connection {
+            if !ssid.is_empty() {
+                result.insert(id, ssid);
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn utf16(value: &[u16]) -> String {

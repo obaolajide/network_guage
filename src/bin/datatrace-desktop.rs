@@ -19,6 +19,9 @@ mod desktop_model;
 mod history;
 #[path = "../sampler.rs"]
 mod sampler;
+#[cfg(windows)]
+#[path = "../tray.rs"]
+mod tray;
 #[path = "../ui_presentation.rs"]
 mod ui_presentation;
 #[path = "../units.rs"]

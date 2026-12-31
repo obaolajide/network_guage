@@ -1,14 +1,14 @@
 [package]
 name = "datatrace"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
-description = "Local Windows network counter diagnostic"
+description = "Local Windows network usage monitor"
 publish = false
 default-run = "datatrace"
 
 [features]
 attribution = ["dep:windows"]
-desktop = ["attribution", "dep:rusqlite", "windows-sys/Win32_Graphics_Gdi", "windows-sys/Win32_Graphics_Dwm", "windows-sys/Win32_UI_WindowsAndMessaging", "windows-sys/Win32_UI_Controls", "windows-sys/Win32_UI_HiDpi", "windows-sys/Win32_UI_Input_KeyboardAndMouse", "windows-sys/Win32_System_LibraryLoader"]
+desktop = ["attribution", "dep:rusqlite", "windows-sys/Win32_Graphics_Gdi", "windows-sys/Win32_Graphics_Dwm", "windows-sys/Win32_UI_WindowsAndMessaging", "windows-sys/Win32_UI_Shell", "windows-sys/Win32_UI_Controls", "windows-sys/Win32_UI_HiDpi", "windows-sys/Win32_UI_Input_KeyboardAndMouse", "windows-sys/Win32_System_LibraryLoader", "windows-sys/Win32_System_Threading"]
 
 [[bin]]
 name = "datatrace-desktop"

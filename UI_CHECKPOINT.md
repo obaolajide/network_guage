@@ -1,6 +1,16 @@
 # UI work checkpoint
 
-## Current checkpoint 14 December 2026
+## Current integrated release 0.1.2
+
+The completed native UI presentation and text-cleanup patches are integrated into `main` with the session app-usage correction, Wi-Fi-specific saved totals, tray operation and installer. Root changes remain uncommitted. The independent UI worktree under `target/ui-design` remains available; integrate future changes as scoped patches rather than overwriting current core files.
+
+The installed app at `%LOCALAPPDATA%\Programs\DataTrace\DataTrace.exe` is 0.1.2 and has been restarted after the text cleanup completed. The installed file matched the combined release hash. Saved history was unchanged through installation: 55,695 samples, 55,193 intervals, 11 app reports, schema 2, integrity `ok`. It is recording; this restart starts a new in-memory session.
+
+This session queries only valid measured session intervals for the selected adapter/network, refreshes app figures every ten seconds, excludes pause/gap intervals, and never falls back to a 24-hour historical report. App records are sorted by download plus upload bytes, descending. Windows per-app accounting can still arrive late. Combined validation passed 44 test invocations (7 CLI, 10 attribution, 27 desktop).
+
+Current packages are `dist/release/DataTrace-0.1.2-windows-x64-setup.exe` and `dist/release/DataTrace-0.1.2-windows-x64.zip`, with checksums alongside. `dist/DataTrace.exe` is the matching portable copy. UI review and remaining display-test limitations are in `UI_DESIGN_REVIEW.md` and `UI_COPY_REVIEW.md`; installation and background validation are in `PACKAGING.md`.
+
+## Previous checkpoint 14 December 2026
 
 Work resumed on `ui`. The app remains native Rust using Windows controls and preserves the supplied palette. SQLite history, seven-day retention, app-report snapshot caching, one-writer locking, explicit coverage/error labels, a shared period selector (default Last 24 hours), and a separate confirmed Delete history action are implemented. Reset session retains its original in-memory meaning.
 

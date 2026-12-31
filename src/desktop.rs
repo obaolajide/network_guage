@@ -13,9 +13,9 @@ use std::{
     collections::HashMap,
     io, mem, ptr,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -30,12 +30,14 @@ use windows_sys::Win32::{
 const BG: u32 = rgb(0xF8F8F2);
 const WHITE: u32 = rgb(0xFFFFFF);
 const TEXT: u32 = rgb(0x26331F);
-const MUTED: u32 = rgb(0x68725F);
+const MUTED: u32 = rgb(0x5D6756);
 const BORDER: u32 = rgb(0xE4E7DA);
 const OLIVE: u32 = rgb(0x587529);
 const GREEN: u32 = rgb(0x71951E);
 const GOLD: u32 = rgb(0xF4BE38);
 const LIGHT_GOLD: u32 = rgb(0xEDDA5E);
+// A darker shade of the supplied gold keeps a thin data series legible on white.
+const UPLOAD_INK: u32 = rgb(0x95670C);
 const PAUSE: i32 = 100;
 const REFRESH: i32 = 101;
 const RESET: i32 = 102;
@@ -43,6 +45,7 @@ const ADAPTER: i32 = 103;
 const TABLE: i32 = 104;
 const PERIOD: i32 = 105;
 const DELETE_HISTORY: i32 = 106;
+const NETWORK: i32 = 107;
 const PILL: i32 = 210;
 const TOTAL_RX: i32 = 220;
 const TOTAL_TX: i32 = 221;
@@ -55,6 +58,8 @@ const APP_PERIOD: i32 = 232;
 const DETAIL: i32 = 233;
 const FOOTER: i32 = 234;
 const CHART_MAX: i32 = 235;
+const ADAPTER_LABEL: i32 = 236;
+const NETWORK_LABEL: i32 = 237;
 
 const fn rgb(hex: u32) -> u32 {
     ((hex >> 16) & 255) | (hex & 0xFF00) | ((hex & 255) << 16)
@@ -72,10 +77,12 @@ enum Event {
     ),
     Apps(
         u32,
+        u64,
         Result<attribution_windows::Report, String>,
         Option<String>,
     ),
-    History(Option<u64>, u32, Result<Summary, String>),
+    History(Option<u64>, u32, Option<String>, Result<Summary, String>),
+    Networks(Vec<(String, String)>),
     Deleted(Result<(), String>),
 }
 
@@ -84,6 +91,7 @@ struct Selection {
     manual: Option<u64>,
     hours: u32,
     paused: bool,
+    network: Option<(String, String)>,
 }
 
 struct State {
@@ -95,6 +103,8 @@ struct State {
     rx: Receiver<Event>,
     stop: Arc<AtomicBool>,
     app_busy: bool,
+    last_apps_refresh: Instant,
+    app_session_id: u64,
     report: Option<attribution_windows::Report>,
     combo_ids: Vec<Option<u64>>,
     combo_signature: Vec<(u64, String, bool)>,
@@ -106,6 +116,10 @@ struct State {
     history_error: Option<String>,
     report_cached: bool,
     report_hours: u32,
+    tray_ready: bool,
+    taskbar_created: u32,
+    networks: Vec<(String, String)>,
+    network: Option<(String, String)>,
 }
 
 impl Drop for State {
@@ -131,6 +145,8 @@ impl State {
             rx,
             stop: Arc::new(AtomicBool::new(false)),
             app_busy: false,
+            last_apps_refresh: Instant::now() - Duration::from_secs(60),
+            app_session_id: 0,
             report: None,
             combo_ids: vec![None],
             combo_signature: Vec::new(),
@@ -140,12 +156,17 @@ impl State {
                 manual: None,
                 hours: 24,
                 paused: false,
+                network: None,
             })),
             clear_history: Arc::new(AtomicBool::new(false)),
             summary: None,
             history_error: None,
             report_cached: false,
             report_hours: 24,
+            tray_ready: false,
+            taskbar_created: 0,
+            networks: Vec::new(),
+            network: None,
         }
     }
     fn p(&self, value: i32) -> i32 {
@@ -191,10 +212,11 @@ impl State {
         for (size, weight) in [
             (14, 400),
             (14, 600),
-            (29, 600),
-            (32, 500),
-            (12, 400),
+            (26, 600),
+            (30, 500),
+            (13, 400),
             (18, 600),
+            (40, 600),
         ] {
             self.fonts.push(CreateFontW(
                 -self.p(size),
@@ -216,10 +238,14 @@ impl State {
         for (&id, &child) in &self.controls {
             let index = match id {
                 200 => 2,
-                TOTAL_RX | TOTAL_TX | TOTAL_ALL => 3,
+                TOTAL_RX | TOTAL_TX => 3,
+                TOTAL_ALL => 6,
                 240 | 241 => 5,
-                201 | 202 | 203 | 204 | 205 | 206 | 207 | 208 | 209 | 225 | 226 | 227 | 228
-                | 229 | QUALITY | APP_STATUS | APP_PERIOD | DETAIL | FOOTER | CHART_MAX => 4,
+                RESET | DELETE_HISTORY => 4,
+                id if id == crate::tray::EXIT as i32 => 4,
+                202 | 206 | 207 | 209 | 226 | 227 | 228 | 229 | QUALITY | APP_STATUS
+                | APP_PERIOD | DETAIL | FOOTER | CHART_MAX | ADAPTER_LABEL | NETWORK_LABEL
+                | RATE_RX | RATE_TX => 4,
                 _ => 0,
             };
             SendMessageW(child, WM_SETFONT, self.fonts[index] as usize, 1);
@@ -233,24 +259,23 @@ impl State {
         self.set_fonts();
         for (id, text, font) in [
             (200, "DataTrace", 2),
-            (201, "Network activity, on your device.", 0),
-            (202, "USAGE WINDOW", 4),
+            (202, "Period", 4),
+            (ADAPTER_LABEL, "Adapter", 4),
+            (NETWORK_LABEL, "Saved network", 4),
             (203, "Downloaded", 0),
             (204, "Uploaded", 0),
-            (205, "Total usage", 0),
+            (205, "Total", 0),
             (TOTAL_RX, "—", 3),
             (TOTAL_TX, "—", 3),
-            (TOTAL_ALL, "—", 3),
+            (TOTAL_ALL, "—", 6),
             (RATE_RX, "Waiting for a sample", 4),
             (RATE_TX, "Waiting for a sample", 4),
-            (225, "Recorded intervals · last 24 hours", 4),
             (240, "Live traffic", 5),
             (206, "Download", 4),
             (207, "Upload", 4),
-            (208, "Recent measured intervals · gaps left blank", 4),
             (CHART_MAX, "Waiting for samples", 4),
             (QUALITY, "Waiting for a connection…", 4),
-            (241, "Application usage", 5),
+            (241, "Apps", 5),
             (
                 APP_STATUS,
                 "Windows history · last 24 hours · may be delayed",
@@ -283,7 +308,7 @@ impl State {
             hwnd,
             REFRESH,
             "BUTTON",
-            "&Refresh apps",
+            "&Refresh",
             WS_TABSTOP | BS_OWNERDRAW as u32,
             0,
         )?;
@@ -329,9 +354,32 @@ impl State {
         SendMessageW(self.controls[&PERIOD], CB_SETCURSEL, 2, 0);
         self.control(
             hwnd,
+            NETWORK,
+            "COMBOBOX",
+            "Network history",
+            WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
+            0,
+        )?;
+        SendMessageW(
+            self.controls[&NETWORK],
+            CB_ADDSTRING,
+            0,
+            wide("History: current connection").as_ptr() as isize,
+        );
+        SendMessageW(self.controls[&NETWORK], CB_SETCURSEL, 0, 0);
+        self.control(
+            hwnd,
             DELETE_HISTORY,
             "BUTTON",
             "&Delete history",
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            4,
+        )?;
+        self.control(
+            hwnd,
+            crate::tray::EXIT as i32,
+            "BUTTON",
+            "E&xit app",
             WS_TABSTOP | BS_OWNERDRAW as u32,
             4,
         )?;
@@ -353,14 +401,9 @@ impl State {
         SendMessageW(list, LVM_SETBKCOLOR, 0, WHITE as isize);
         SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, WHITE as isize);
         SendMessageW(list, LVM_SETTEXTCOLOR, 0, TEXT as isize);
-        for (index, title) in [
-            "Application / bucket",
-            "Downloaded",
-            "Uploaded",
-            "Name source",
-        ]
-        .iter()
-        .enumerate()
+        for (index, title) in ["App / bucket", "Downloaded", "Uploaded", "Identity"]
+            .iter()
+            .enumerate()
         {
             let mut name = wide(title);
             let column = LVCOLUMNW {
@@ -375,6 +418,55 @@ impl State {
                 ..mem::zeroed()
             };
             SendMessageW(list, LVM_INSERTCOLUMNW, index, &column as *const _ as isize);
+        }
+        // Native dialog navigation follows sibling order. Match the visible
+        // reading order after moving Refresh beside the app-usage section.
+        let mut previous = HWND_TOP;
+        for id in [
+            200,
+            PILL,
+            PAUSE,
+            202,
+            PERIOD,
+            ADAPTER_LABEL,
+            ADAPTER,
+            RESET,
+            205,
+            TOTAL_ALL,
+            203,
+            TOTAL_RX,
+            204,
+            TOTAL_TX,
+            240,
+            206,
+            RATE_RX,
+            207,
+            RATE_TX,
+            CHART_MAX,
+            QUALITY,
+            NETWORK_LABEL,
+            NETWORK,
+            241,
+            REFRESH,
+            APP_STATUS,
+            APP_PERIOD,
+            TABLE,
+            DETAIL,
+            FOOTER,
+            DELETE_HISTORY,
+            crate::tray::EXIT as i32,
+        ] {
+            let child = self.controls[&id];
+            SetWindowPos(
+                child,
+                previous,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            previous = child;
         }
         SetTimer(hwnd, 1, 250, None);
         self.layout(hwnd);
@@ -425,7 +517,7 @@ impl State {
                         .adapters
                         .iter()
                         .find(|row| Some(row.id) == selected)
-                        .map(|row| (row.guid.clone(), row.name.clone()));
+                        .map(|row| (row.history_key(), row.history_name()));
                     if let (Some(id), Some((guid, name))) = (selected, selected_adapter.as_ref()) {
                         last_selected = Some((id, guid.clone(), name.clone()));
                     }
@@ -471,6 +563,7 @@ impl State {
                     let _ = tx.send(Event::History(
                         choice.manual,
                         choice.hours,
+                        choice.network.as_ref().map(|row| row.0.clone()),
                         Err(format!("History unavailable: {error}")),
                     ));
                 }
@@ -478,6 +571,7 @@ impl State {
                     choice.hours,
                     choice.manual,
                     selected_adapter.as_ref().map(|row| row.0.clone()),
+                    choice.network.clone(),
                 );
                 if !persistence_failed
                     && (last_key.as_ref() != Some(&key)
@@ -485,7 +579,10 @@ impl State {
                 {
                     let summary = match database.as_mut() {
                         Ok(db) => {
-                            let adapter = match selected_adapter {
+                            if let Ok(networks) = db.networks() {
+                                let _ = tx.send(Event::Networks(networks));
+                            }
+                            let adapter = match choice.network.clone().or(selected_adapter) {
                                 Some(adapter) => Ok(Some(adapter)),
                                 None if choice.manual.is_none() => db.latest_adapter(),
                                 None => Ok(None),
@@ -504,7 +601,12 @@ impl State {
                         Err(error) => Err(format!("History unavailable: {error}")),
                     };
                     if tx
-                        .send(Event::History(choice.manual, choice.hours, summary))
+                        .send(Event::History(
+                            choice.manual,
+                            choice.hours,
+                            choice.network.as_ref().map(|row| row.0.clone()),
+                            summary,
+                        ))
                         .is_err()
                     {
                         break;
@@ -519,6 +621,7 @@ impl State {
                             let _ = tx.send(Event::History(
                                 choice.manual,
                                 choice.hours,
+                                choice.network.as_ref().map(|row| row.0.clone()),
                                 Err(format!("History cleanup failed: {error}")),
                             ));
                         }
@@ -552,42 +655,57 @@ impl State {
         GetClientRect(hwnd, &mut rect);
         let w = rect.right * 96 / self.dpi as i32;
         let h = rect.bottom * 96 / self.dpi as i32;
-        let compact = (780 - h).clamp(0, 60);
-        let shift = compact + compact.min(20);
-        self.place(200, 62, 21, 270, 42);
-        self.place(201, 63, 65, 350, 22);
-        self.place(PILL, w - 411, 32, 145, 25);
-        self.place(PAUSE, w - 253, 26, 91, 38);
-        self.place(REFRESH, w - 150, 26, 126, 38);
-        self.place(202, 25, 104, 110, 20);
-        self.place(PERIOD, 145, 96, 190, 240);
-        self.place(ADAPTER, w - 440, 96, 280, 240);
-        self.place(RESET, w - 147, 94, 123, 32);
-        let cw = (w - 72) / 3;
-        for (offset, title, total, sub) in [
-            (0, 203, TOTAL_RX, RATE_RX),
-            (1, 204, TOTAL_TX, RATE_TX),
-            (2, 205, TOTAL_ALL, 225),
-        ] {
-            let x = 24 + offset * (cw + 12);
-            self.place(title, x + 20, 151, cw - 36, 22);
-            self.place(total, x + 18, 177, cw - 34, 46);
-            self.place(sub, x + 20, 226, cw - 35, 19);
+        let compact = (780 - h).clamp(0, 16);
+        self.place(200, 62, 18, 220, 36);
+        self.place(PILL, w - 395, 29, 260, 25);
+        self.place(PAUSE, w - 116, 23, 92, 36);
+        self.place(202, 24, 68, 210, 20);
+        self.place(PERIOD, 24, 90, 210, 240);
+        self.place(ADAPTER_LABEL, 258, 68, w - 430, 20);
+        self.place(ADAPTER, 258, 90, w - 429, 240);
+        self.place(RESET, w - 147, 88, 123, 32);
+
+        let inner = w - 48;
+        let downloaded = 24 + inner * 44 / 100;
+        let uploaded = 24 + inner * 72 / 100;
+        self.place(205, 44, 144, downloaded - 64, 22);
+        self.place(TOTAL_ALL, 42, 170, downloaded - 62, 52);
+        for (x, title, total) in [(downloaded, 203, TOTAL_RX), (uploaded, 204, TOTAL_TX)] {
+            self.place(title, x + 20, 154, inner * 28 / 100 - 38, 22);
+            self.place(total, x + 18, 184, inner * 28 / 100 - 36, 42);
         }
-        self.place(240, 44, 286, 145, 27);
-        self.place(206, 220, 292, 88, 20);
-        self.place(207, 322, 292, 75, 20);
-        self.place(CHART_MAX, w - 230, 292, 184, 20);
-        self.place(208, 44, 428 - compact, 350, 20);
-        self.place(QUALITY, 25, 466 - compact, w - 50, 22);
-        self.place(241, 25, 508 - shift, 250, 27);
-        self.place(APP_STATUS, 25, 539 - shift, w - 50, 21);
-        self.place(APP_PERIOD, 25, 564 - shift, w - 50, 20);
-        self.place(TABLE, 24, 594 - shift, w - 48, h - 674 + shift);
-        self.place(DETAIL, 25, h - 69, w - 50, 22);
-        self.place(FOOTER, 25, h - 35, w - 190, 22);
-        self.place(DELETE_HISTORY, w - 150, h - 40, 126, 28);
-        let widths = [w - 530, 140, 140, 170];
+
+        self.place(240, 44, 270, 135, 26);
+        self.place(206, 216, 265, 155, 19);
+        self.place(RATE_RX, 216, 285, 180, 20);
+        self.place(207, 423, 265, 155, 19);
+        self.place(RATE_TX, 423, 285, 180, 20);
+        self.place(CHART_MAX, w - 222, 271, 176, 20);
+        self.place(QUALITY, 24, 394 - compact, w - 48, 36);
+        self.place(NETWORK_LABEL, w - 415, 396 - compact, 105, 20);
+        self.place(NETWORK, w - 305, 388 - compact, 281, 260);
+        if self.controls.contains_key(&NETWORK) {
+            self.place(QUALITY, 24, 394 - compact, w - 460, 36);
+        }
+        ShowWindow(
+            self.controls[&NETWORK_LABEL],
+            if self.controls.contains_key(&NETWORK) {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+
+        self.place(241, 24, 438 - compact, w - 200, 27);
+        self.place(REFRESH, w - 150, 434 - compact, 126, 34);
+        self.place(APP_STATUS, 24, 471 - compact, w - 48, 22);
+        self.place(APP_PERIOD, 24, 499 - compact, w - 48, 20);
+        self.place(TABLE, 24, 527 - compact, w - 48, h - 635 + compact);
+        self.place(DETAIL, 25, h - 98, w - 50, 34);
+        self.place(FOOTER, 25, h - 53, w - 290, 42);
+        self.place(DELETE_HISTORY, w - 245, h - 48, 126, 30);
+        self.place(crate::tray::EXIT as i32, w - 108, h - 48, 84, 30);
+        let widths = [w - 482, 128, 128, 154];
         for (i, width) in widths.iter().enumerate() {
             SendMessageW(
                 self.controls[&TABLE],
@@ -607,8 +725,40 @@ impl State {
         InvalidateRect(self.controls[&TABLE], ptr::null(), 1);
         InvalidateRect(hwnd, ptr::null(), 0);
     }
+    unsafe fn clear_apps(&mut self, message: &str) {
+        self.report = None;
+        self.report_cached = false;
+        SendMessageW(self.controls[&TABLE], LVM_DELETEALLITEMS, 0, 0);
+        self.text(APP_STATUS, message);
+        self.text(
+            APP_PERIOD,
+            if self.hours == 0 {
+                "This session · gaps excluded"
+            } else {
+                "Windows accounting"
+            },
+        );
+        self.text(DETAIL, "");
+    }
+    unsafe fn sync_app_session(&mut self) {
+        if self.app_session_id != self.model.session_id {
+            self.app_session_id = self.model.session_id;
+            self.clear_apps("Loading session usage…");
+            self.last_apps_refresh = Instant::now() - Duration::from_secs(60);
+            self.refresh_apps();
+        }
+    }
     unsafe fn refresh_apps(&mut self) {
         if self.app_busy {
+            return;
+        }
+        self.last_apps_refresh = Instant::now();
+        let hours = self.hours;
+        let session_id = self.model.session_id;
+        let intervals = self.model.app_intervals.clone();
+        let scope = self.model.app_scope.clone();
+        if hours == 0 && (intervals.is_empty() || scope.is_none()) {
+            self.clear_apps("Waiting for session measurements…");
             return;
         }
         self.app_busy = true;
@@ -617,17 +767,28 @@ impl State {
         self.text(
             APP_STATUS,
             if self.report.is_some() {
-                "Refreshing Windows history · showing the previous result"
+                "Refreshing… Previous result shown."
             } else {
-                "Reading Windows history · this can take a few seconds"
+                "Reading Windows usage…"
             },
         );
         let tx = self.tx.clone();
-        let hours = self.hours.max(1);
-        // Session measurements have no historical app equivalent; retain an
-        // explicitly labelled 24-hour Windows report for that view.
-        let hours = if self.hours == 0 { 24 } else { hours };
         thread::spawn(move || {
+            if hours == 0 {
+                let result = match scope {
+                    Some((guid, ssid)) => attribution_windows::collect_session(
+                        &intervals,
+                        &guid,
+                        ssid.as_deref(),
+                        Duration::from_secs(20),
+                    ),
+                    None => Err(io::Error::other("Session network unavailable")),
+                }
+                .map_err(|error| error.to_string());
+                // A saved historical report is never substituted for a session.
+                let _ = tx.send(Event::Apps(hours, session_id, result, None));
+                return;
+            }
             let options = attribution::Options {
                 hours,
                 timeout: Duration::from_secs(20),
@@ -659,7 +820,7 @@ impl State {
                     None => (Err(error.to_string()), None),
                 },
             };
-            let _ = tx.send(Event::Apps(hours, result, note));
+            let _ = tx.send(Event::Apps(hours, session_id, result, note));
         });
     }
     unsafe fn update_combo(&mut self) {
@@ -667,7 +828,7 @@ impl State {
             .model
             .adapters
             .iter()
-            .map(|row| (row.id, row.name.clone(), row.up))
+            .map(|row| (row.id, row.history_name(), row.up))
             .collect::<Vec<_>>();
         if signature == self.combo_signature {
             return;
@@ -689,7 +850,7 @@ impl State {
             }
             let label = format!(
                 "{}{}",
-                row.name,
+                row.history_name(),
                 if row.up { "" } else { " (disconnected)" }
             );
             SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
@@ -715,6 +876,7 @@ impl State {
     }
     unsafe fn update_metrics(&self) {
         let session = self.hours == 0;
+        EnableWindow(self.controls[&NETWORK], (!session) as i32);
         let available = if session {
             self.model.selected.is_some()
         } else {
@@ -757,13 +919,18 @@ impl State {
             RATE_TX,
             &crate::ui_presentation::rate(self.model.rates.map(|value| value.1)),
         );
-        self.text(QUALITY, &self.model.quality);
+        let selected = self
+            .model
+            .adapters
+            .iter()
+            .find(|row| Some(row.id) == self.model.selected);
         self.text(
-            225,
-            if session {
-                "Valid samples · this session only"
+            QUALITY,
+            if selected.is_some_and(|row| row.up && row.kind == "Wi-Fi" && row.wifi_ssid.is_none())
+            {
+                "Wi-Fi name unavailable"
             } else {
-                "Saved intervals · selected window"
+                crate::ui_presentation::measurement_note(&self.model.quality)
             },
         );
         let name = self
@@ -779,7 +946,7 @@ impl State {
                 format!(
                     "●  {}",
                     if row.up {
-                        row.name.as_str()
+                        row.wifi_ssid.as_deref().unwrap_or(row.name.as_str())
                     } else {
                         "Disconnected"
                     }
@@ -805,13 +972,18 @@ impl State {
         {
             match summary.first_utc_ms {
                 Some(first) => {
-                    let start = attribution_windows::unix_millis_utc(first).unwrap_or_else(|_|"unknown".into());
-                    format!("Saved for {} · coverage starts {} UTC · gaps excluded",summary.adapter_name,start.get(..19).unwrap_or(&start).replace('T'," "))
+                    let start = attribution_windows::unix_millis_utc(first)
+                        .unwrap_or_else(|_| "unknown".into());
+                    format!(
+                        "{} · from {} UTC · gaps excluded",
+                        summary.adapter_name,
+                        start.get(..16).unwrap_or(&start).replace('T', " ")
+                    )
                 }
-                None => "No recorded intervals in this window yet · keep DataTrace open to collect history".into(),
+                None => "No saved measurements in this period.".into(),
             }
         } else {
-            "Local history · recording while this app is open".into()
+            "".into()
         };
         self.text(FOOTER, &footer);
         self.text(
@@ -820,6 +992,9 @@ impl State {
         );
     }
     unsafe fn show_apps(&mut self) {
+        if let Some(report) = self.report.as_mut() {
+            attribution::sort_records(&mut report.records);
+        }
         let table = self.controls[&TABLE];
         SendMessageW(table, LVM_DELETEALLITEMS, 0, 0);
         let Some(report) = &self.report else {
@@ -857,21 +1032,21 @@ impl State {
         self.text(
             APP_STATUS,
             &format!(
-                "{}{} OS-attributed records · {} · {} h window · may be delayed",
-                if self.report_cached {
-                    "Saved result · "
-                } else {
-                    ""
-                },
+                "{}{} Windows records · {} · {} · may lag",
+                if self.report_cached { "Saved · " } else { "" },
                 report.records.len(),
                 report.profile_name,
-                self.report_hours,
+                if self.report_hours == 0 {
+                    "This session".into()
+                } else {
+                    format!("{} h", self.report_hours)
+                },
             ),
         );
         self.text(
             APP_PERIOD,
             &format!(
-                "Window (UTC): {}  →  {}",
+                "{} → {} UTC{}",
                 report
                     .start_utc
                     .get(..19)
@@ -881,7 +1056,12 @@ impl State {
                     .end_utc
                     .get(..19)
                     .unwrap_or(&report.end_utc)
-                    .replace('T', " ")
+                    .replace('T', " "),
+                if self.report_hours == 0 {
+                    " · gaps excluded"
+                } else {
+                    ""
+                },
             ),
         );
         let sums = report.records.iter().fold((0u128, 0u128), |(rx, tx), row| {
@@ -891,14 +1071,12 @@ impl State {
             Ok((rx, tx)) => {
                 let value = (*rx as i128 + *tx as i128) - (sums.0 as i128 + sums.1 as i128);
                 format!(
-                    "OS aggregate difference: {}{} · select a row for its Windows identity",
+                    "OS difference: {}{}",
                     if value < 0 { "−" } else { "" },
                     bytes(value.unsigned_abs())
                 )
             }
-            Err(_) => {
-                "OS aggregate comparison unavailable · select a row for its Windows identity".into()
-            }
+            Err(_) => "OS comparison unavailable".into(),
         };
         self.text(DETAIL, &residual);
     }
@@ -913,6 +1091,20 @@ impl State {
                         Ok(snapshot) => {
                             let route_warning = snapshot.route_warning.clone();
                             self.model.observe(snapshot.adapters, now, wall);
+                            self.sync_app_session();
+                            if self.network.is_none() {
+                                let key = self
+                                    .model
+                                    .adapters
+                                    .iter()
+                                    .find(|row| Some(row.id) == self.model.selected)
+                                    .map(|row| row.history_key());
+                                if self.summary.as_ref().is_some_and(|summary| {
+                                    key.as_ref().is_some_and(|key| *key != summary.adapter_guid)
+                                }) {
+                                    self.summary = None;
+                                }
+                            }
                             if let Some(warning) = route_warning {
                                 self.model.quality =
                                     format!("Route status unavailable · {warning}");
@@ -925,8 +1117,42 @@ impl State {
                     }
                     self.update_metrics();
                 }
-                Event::History(manual, hours, result) => {
-                    if manual != self.model.manual || hours != self.hours {
+                Event::Networks(networks) => {
+                    if networks != self.networks {
+                        self.networks = networks;
+                        let combo = self.controls[&NETWORK];
+                        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+                        SendMessageW(
+                            combo,
+                            CB_ADDSTRING,
+                            0,
+                            wide("History: current connection").as_ptr() as isize,
+                        );
+                        for (_, name) in &self.networks {
+                            SendMessageW(combo, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+                        }
+                        let index = self
+                            .network
+                            .as_ref()
+                            .and_then(|selected| {
+                                self.networks.iter().position(|row| row.0 == selected.0)
+                            })
+                            .map_or(0, |i| i + 1);
+                        if index == 0 && self.network.is_some() {
+                            self.network = None;
+                            self.summary = None;
+                            if let Ok(mut selection) = self.selection.lock() {
+                                selection.network = None;
+                            }
+                        }
+                        SendMessageW(combo, CB_SETCURSEL, index, 0);
+                    }
+                }
+                Event::History(manual, hours, network, result) => {
+                    if manual != self.model.manual
+                        || hours != self.hours
+                        || network != self.network.as_ref().map(|row| row.0.clone())
+                    {
                         continue;
                     }
                     match result {
@@ -955,42 +1181,47 @@ impl State {
                         );
                     }
                 },
-                Event::Apps(hours, result, note) => {
+                Event::Apps(hours, session_id, result, note) => {
                     self.app_busy = false;
-                    self.text(REFRESH, "&Refresh apps");
+                    self.text(REFRESH, "&Refresh");
                     EnableWindow(self.controls[&REFRESH], 1);
-                    let requested = if self.hours == 0 { 24 } else { self.hours };
-                    if hours != requested {
+                    if hours != self.hours || session_id != self.model.session_id {
                         self.refresh_apps();
                         continue;
                     }
                     match result {
-                        Ok(report) => {
+                        Ok(mut report) => {
+                            attribution::sort_records(&mut report.records);
                             self.report = Some(report);
                             self.report_hours = hours;
                             self.report_cached = note
                                 .as_ref()
                                 .is_some_and(|note| note.starts_with("Saved Windows result"));
                             self.show_apps();
+                            if hours == 0
+                                && self
+                                    .report
+                                    .as_ref()
+                                    .is_some_and(|report| report.records.is_empty())
+                            {
+                                self.text(APP_STATUS, "Waiting for Windows session usage…");
+                            }
                             if let Some(note) = note {
                                 self.text(DETAIL, &note);
                             }
                         }
                         Err(error) => {
                             if self.report.is_some() {
-                                self.text(APP_STATUS,"Refresh failed · showing previous Windows records · Refresh apps to retry");
+                                self.text(APP_STATUS, "Refresh failed. Previous result shown.");
                                 // Preserve the previous result's displayed UTC window.
                                 self.text(DETAIL, &error);
                             } else {
                                 self.text(
                                     APP_STATUS,
-                                    "Windows app usage unavailable · use Refresh apps to retry",
+                                    "Windows usage unavailable. Refresh to retry.",
                                 );
                                 self.text(APP_PERIOD, &error);
-                                self.text(
-                                    DETAIL,
-                                    "No app figures are inferred from adapter traffic.",
-                                );
+                                self.text(DETAIL, "");
                             }
                         }
                     }
@@ -1039,6 +1270,54 @@ unsafe fn line(dc: HDC, points: &[POINT], color: u32, width: i32) {
     SelectObject(dc, old);
     DeleteObject(pen);
 }
+unsafe fn chart_segment(dc: HDC, points: &[POINT], color: u32, width: i32, dashed: bool) {
+    if points.is_empty() {
+        return;
+    }
+    if points.len() == 1 {
+        let point = points[0];
+        let r = width.max(2);
+        rounded(
+            dc,
+            RECT {
+                left: point.x - r,
+                top: point.y - r,
+                right: point.x + r + 1,
+                bottom: point.y + r + 1,
+            },
+            color,
+            color,
+            r * 2,
+        );
+        return;
+    }
+    if dashed {
+        let brush = LOGBRUSH {
+            lbStyle: BS_SOLID as u32,
+            lbColor: color,
+            lbHatch: 0,
+        };
+        let pattern = [4, 3];
+        let pen = ExtCreatePen(
+            (PS_GEOMETRIC | PS_USERSTYLE | PS_ENDCAP_FLAT | PS_JOIN_ROUND) as u32,
+            width.max(1) as u32,
+            &brush,
+            pattern.len() as u32,
+            pattern.as_ptr(),
+        );
+        if pen.is_null() {
+            line(dc, points, color, width);
+            return;
+        }
+        let old = SelectObject(dc, pen);
+        SetBkMode(dc, TRANSPARENT as i32);
+        Polyline(dc, points.as_ptr(), points.len() as i32);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    } else {
+        line(dc, points, color, width);
+    }
+}
 unsafe fn paint(hwnd: HWND, state: Option<&State>) {
     let mut ps = PAINTSTRUCT::default();
     let target = BeginPaint(hwnd, &mut ps);
@@ -1052,42 +1331,47 @@ unsafe fn paint(hwnd: HWND, state: Option<&State>) {
         let p = |value| state.p(value);
         let w = rect.right * 96 / state.dpi as i32;
         let h = rect.bottom * 96 / state.dpi as i32;
-        let compact = (780 - h).clamp(0, 60);
-        let card = (w - 72) / 3;
-        for i in 0..3 {
-            let x = 24 + i * (card + 12);
-            rounded(
+        let compact = (780 - h).clamp(0, 16);
+        let inner = w - 48;
+        rounded(
+            dc,
+            RECT {
+                left: p(24),
+                top: p(130),
+                right: p(w - 24),
+                bottom: p(242),
+            },
+            WHITE,
+            BORDER,
+            p(12),
+        );
+        for x in [24 + inner * 44 / 100, 24 + inner * 72 / 100] {
+            line(
                 dc,
-                RECT {
-                    left: p(x),
-                    top: p(136),
-                    right: p(x + card),
-                    bottom: p(258),
-                },
-                WHITE,
+                &[POINT { x: p(x), y: p(154) }, POINT { x: p(x), y: p(222) }],
                 BORDER,
-                p(15),
+                1,
             );
         }
         rounded(
             dc,
             RECT {
                 left: p(24),
-                top: p(274),
+                top: p(258),
                 right: p(w - 24),
-                bottom: p(455 - compact),
+                bottom: p(384 - compact),
             },
             WHITE,
             BORDER,
-            p(15),
+            p(12),
         );
         rounded(
             dc,
             RECT {
                 left: p(25),
-                top: p(32),
+                top: p(27),
                 right: p(49),
-                bottom: p(56),
+                bottom: p(51),
             },
             OLIVE,
             OLIVE,
@@ -1096,36 +1380,49 @@ unsafe fn paint(hwnd: HWND, state: Option<&State>) {
         line(
             dc,
             &[
-                POINT { x: p(29), y: p(47) },
-                POINT { x: p(34), y: p(47) },
-                POINT { x: p(37), y: p(39) },
-                POINT { x: p(41), y: p(45) },
-                POINT { x: p(46), y: p(39) },
+                POINT { x: p(29), y: p(42) },
+                POINT { x: p(34), y: p(42) },
+                POINT { x: p(37), y: p(34) },
+                POINT { x: p(41), y: p(40) },
+                POINT { x: p(46), y: p(34) },
             ],
             LIGHT_GOLD,
             p(2).max(1),
         );
-        fill(
+
+        // Line styles and labels identify each series without color alone.
+        line(
             dc,
-            &RECT {
-                left: p(206),
-                top: p(297),
-                right: p(214),
-                bottom: p(305),
-            },
+            &[
+                POINT {
+                    x: p(199),
+                    y: p(275),
+                },
+                POINT {
+                    x: p(209),
+                    y: p(275),
+                },
+            ],
             GREEN,
+            p(2).max(1),
         );
-        fill(
-            dc,
-            &RECT {
-                left: p(309),
-                top: p(297),
-                right: p(317),
-                bottom: p(305),
-            },
-            GOLD,
-        );
-        for y in [334, 374 - compact / 2, 414 - compact] {
+        for x in [406, 413] {
+            line(
+                dc,
+                &[
+                    POINT { x: p(x), y: p(275) },
+                    POINT {
+                        x: p(x + 3),
+                        y: p(275),
+                    },
+                ],
+                UPLOAD_INK,
+                p(2).max(1),
+            );
+        }
+        let top = 310;
+        let bottom = 362 - compact;
+        for y in [top, bottom] {
             line(
                 dc,
                 &[
@@ -1144,24 +1441,29 @@ unsafe fn paint(hwnd: HWND, state: Option<&State>) {
             .history
             .iter()
             .flatten()
+            .filter(|point| {
+                point.0.is_finite() && point.1.is_finite() && point.0 >= 0.0 && point.1 >= 0.0
+            })
             .map(|point| point.0.max(point.1))
             .fold(1.0_f64, f64::max);
-        for (channel, color) in [(0, GREEN), (1, GOLD)] {
+        for (channel, color) in [(0, GREEN), (1, UPLOAD_INK)] {
             let mut segment = Vec::new();
             let offset = 60usize.saturating_sub(state.model.history.len());
             for (index, point) in state.model.history.iter().enumerate() {
-                if let Some(point) = point {
+                if let Some(point) = point.filter(|point| {
+                    point.0.is_finite() && point.1.is_finite() && point.0 >= 0.0 && point.1 >= 0.0
+                }) {
                     let value = if channel == 0 { point.0 } else { point.1 };
                     segment.push(POINT {
                         x: p(44 + ((offset + index) as i32 * (w - 88)) / 59),
-                        y: p(414 - compact - (value / max * (78 - compact) as f64) as i32),
+                        y: p(bottom - (value / max * (bottom - top) as f64) as i32),
                     });
                 } else {
-                    line(dc, &segment, color, p(2).max(1));
+                    chart_segment(dc, &segment, color, p(2).max(1), channel == 1);
                     segment.clear();
                 }
             }
-            line(dc, &segment, color, p(2).max(1));
+            chart_segment(dc, &segment, color, p(2).max(1), channel == 1);
         }
     }
     BitBlt(target, 0, 0, rect.right, rect.bottom, dc, 0, 0, SRCCOPY);
@@ -1178,11 +1480,9 @@ unsafe fn button(item: &DRAWITEMSTRUCT) {
     let color = if disabled {
         BORDER
     } else if primary {
-        if selected {
-            GREEN
-        } else {
-            OLIVE
-        }
+        if selected { GREEN } else { OLIVE }
+    } else if selected {
+        BG
     } else {
         WHITE
     };
@@ -1241,7 +1541,7 @@ unsafe extern "system" fn window_proc(
             dc,
             match id {
                 TOTAL_RX | TOTAL_TX | TOTAL_ALL | 200 | 240 | 241 => TEXT,
-                RATE_RX | RATE_TX | PILL => OLIVE,
+                PILL => OLIVE,
                 _ => MUTED,
             },
         );
@@ -1251,8 +1551,6 @@ unsafe extern "system" fn window_proc(
                 | 205
                 | 206
                 | 207
-                | 208
-                | 225
                 | TOTAL_RX
                 | TOTAL_TX
                 | TOTAL_ALL
@@ -1273,7 +1571,7 @@ unsafe extern "system" fn window_proc(
         let info = &mut *(lparam as *mut MINMAXINFO);
         info.ptMinTrackSize = POINT {
             x: 860 * dpi / 96,
-            y: 720 * dpi / 96,
+            y: 780 * dpi / 96,
         };
         return 0;
     }
@@ -1281,6 +1579,7 @@ unsafe extern "system" fn window_proc(
         return 1;
     }
     if message == WM_DESTROY {
+        crate::tray::remove(hwnd);
         KillTimer(hwnd, 1);
         PostQuitMessage(0);
         return 0;
@@ -1291,6 +1590,10 @@ unsafe extern "system" fn window_proc(
     }
     let holder = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
     if !holder.is_null() {
+        if message == crate::tray::CALLBACK {
+            crate::tray::callback(hwnd, (lparam as u32) & 0xffff);
+            return 0;
+        }
         let cell = &*holder;
         if message == WM_PAINT {
             let state = cell.try_borrow().ok();
@@ -1298,8 +1601,17 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         if let Ok(mut state) = cell.try_borrow_mut() {
+            if state.taskbar_created != 0 && message == state.taskbar_created {
+                state.tray_ready = crate::tray::add(hwnd);
+                if !state.tray_ready {
+                    crate::tray::show(hwnd);
+                }
+                return 0;
+            }
             match message {
                 WM_CREATE => {
+                    state.taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+                    state.tray_ready = crate::tray::add(hwnd);
                     if let Err(error) = state.init(hwnd) {
                         show_error(&error.to_string());
                         return -1;
@@ -1307,6 +1619,10 @@ unsafe extern "system" fn window_proc(
                     return 0;
                 }
                 WM_SIZE => {
+                    if wparam == SIZE_MINIMIZED as usize && state.tray_ready {
+                        ShowWindow(hwnd, SW_HIDE);
+                        return 0;
+                    }
                     state.layout(hwnd);
                     return 0;
                 }
@@ -1328,12 +1644,23 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_TIMER => {
                     state.poll(hwnd);
+                    if state.hours == 0
+                        && !state.app_busy
+                        && state.last_apps_refresh.elapsed() >= Duration::from_secs(10)
+                    {
+                        state.refresh_apps();
+                    }
                     return 0;
                 }
                 WM_COMMAND => {
                     let id = (wparam & 0xffff) as i32;
                     let code = (wparam >> 16) as u32;
                     match id {
+                        value if value == crate::tray::SHOW as i32 => crate::tray::show(hwnd),
+                        value if value == crate::tray::EXIT as i32 => {
+                            state.stop.store(true, Ordering::Relaxed);
+                            DestroyWindow(hwnd);
+                        }
                         PAUSE => {
                             state.model.pause();
                             if let Ok(mut selection) = state.selection.lock() {
@@ -1343,6 +1670,7 @@ unsafe extern "system" fn window_proc(
                         }
                         RESET => {
                             state.model.reset();
+                            state.sync_app_session();
                             state.update_metrics();
                         }
                         DELETE_HISTORY => {
@@ -1358,6 +1686,7 @@ unsafe extern "system" fn window_proc(
                                 SendMessageW(state.controls[&PERIOD], CB_GETCURSEL, 0, 0) as usize;
                             if let Some((hours, _)) = history::PERIODS.get(index) {
                                 state.hours = *hours;
+                                state.clear_apps("Loading app usage for the selected window…");
                                 state.summary = None;
                                 if let Ok(mut selection) = state.selection.lock() {
                                     selection.hours = *hours;
@@ -1367,11 +1696,25 @@ unsafe extern "system" fn window_proc(
                             }
                         }
                         REFRESH => state.refresh_apps(),
+                        NETWORK if code == CBN_SELCHANGE => {
+                            let index =
+                                SendMessageW(state.controls[&NETWORK], CB_GETCURSEL, 0, 0) as usize;
+                            state.network = index
+                                .checked_sub(1)
+                                .and_then(|i| state.networks.get(i))
+                                .cloned();
+                            state.summary = None;
+                            if let Ok(mut selection) = state.selection.lock() {
+                                selection.network = state.network.clone();
+                            }
+                            state.update_metrics();
+                        }
                         ADAPTER if code == CBN_SELCHANGE => {
                             let index =
                                 SendMessageW(state.controls[&ADAPTER], CB_GETCURSEL, 0, 0) as usize;
                             if let Some(id) = state.combo_ids.get(index).copied() {
                                 state.model.select(id);
+                                state.sync_app_session();
                                 state.summary = None;
                                 if let Ok(mut selection) = state.selection.lock() {
                                     selection.manual = id;
@@ -1399,6 +1742,20 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                 }
+                WM_CLOSE => {
+                    if state.tray_ready {
+                        ShowWindow(hwnd, SW_HIDE);
+                    } else {
+                        DestroyWindow(hwnd);
+                    }
+                    return 0;
+                }
+                WM_QUERYENDSESSION => return 1,
+                WM_ENDSESSION if wparam != 0 => {
+                    state.stop.store(true, Ordering::Relaxed);
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
                 _ => {}
             }
         }
@@ -1418,8 +1775,63 @@ pub fn show_error(message: &str) {
 }
 
 pub fn run() -> io::Result<()> {
+    let _runtime = collector::initialize_runtime()?;
+    let path = history::data_path()?;
+    // Scope window discovery to this database, including isolated test instances.
+    let key = path
+        .to_string_lossy()
+        .to_lowercase()
+        .bytes()
+        .fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    let class = wide(&format!("DataTraceDesktopWindow-{key:016x}"));
+    let background = std::env::args_os().any(|arg| arg == "--background");
+    if std::env::args_os().any(|arg| arg == "--exit") {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // The installer uses this to stop the existing tray instance before
+        // removing its files. Wait for the process, including its SQLite handles.
+        unsafe {
+            let existing = FindWindowW(class.as_ptr(), ptr::null());
+            if existing.is_null() {
+                return Ok(());
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(existing, &mut pid);
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if process.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            PostMessageW(existing, WM_COMMAND, crate::tray::EXIT, 0);
+            let result = WaitForSingleObject(process, 10_000);
+            CloseHandle(process);
+            if result != WAIT_OBJECT_0 {
+                return Err(io::Error::other(
+                    "DataTrace did not exit; close it from its tray menu and retry",
+                ));
+            }
+        }
+        return Ok(());
+    }
     // Prevent overlapping collectors writing to one history database.
-    let _history_lock = history::writer_lock(&history::data_path()?)?;
+    let _history_lock = match history::writer_lock(&path) {
+        Ok(lock) => lock,
+        Err(error) => {
+            // Opening the shortcut again restores the running tray instance.
+            let existing = unsafe { FindWindowW(class.as_ptr(), ptr::null()) };
+            if existing.is_null() {
+                return Err(error);
+            }
+            if !background {
+                unsafe {
+                    crate::tray::show(existing);
+                }
+            }
+            return Ok(());
+        }
+    };
     // SAFETY: all UI handles and state stay on this thread for the entire message loop.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1429,7 +1841,6 @@ pub fn run() -> io::Result<()> {
         };
         InitCommonControlsEx(&controls);
         let instance = GetModuleHandleW(ptr::null());
-        let class = wide("DataTraceDesktopWindow");
         let window_class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(window_proc),
@@ -1449,7 +1860,7 @@ pub fn run() -> io::Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
             class.as_ptr(),
-            wide("DataTrace").as_ptr(),
+            wide(&format!("DataTrace {}", env!("CARGO_PKG_VERSION"))).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1463,6 +1874,9 @@ pub fn run() -> io::Result<()> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
+        // Hidden startup does not reliably deliver an initial WM_SIZE. Lay out
+        // controls before any timer can populate the native list or combo boxes.
+        state.borrow().layout(hwnd);
         let color = BG;
         DwmSetWindowAttribute(
             hwnd,
@@ -1470,8 +1884,10 @@ pub fn run() -> io::Result<()> {
             &color as *const _ as *const _,
             4,
         );
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+        if !background || !state.borrow().tray_ready {
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+        }
         let mut message = MSG::default();
         loop {
             let result = GetMessageW(&mut message, ptr::null_mut(), 0, 0);

@@ -13,15 +13,17 @@ Phase 1 command-line diagnostic implemented, with a separate experimental applic
 
 The project name is **DataTrace**; the Rust package and executable name is `datatrace`. The workspace folder remains `network_guage`.
 
-## Desktop preview on the ui branch
+## Desktop preview
 
-A native Windows desktop interface is available on the `ui` branch, written in Rust using Windows controls. It uses the supplied yellow-and-olive palette, SQLite usage history, a shared period selector defaulting to the last 24 hours, a live traffic chart, adapter selection, pause/resume, session reset, and a separate Windows application-usage table. Tauri and a browser runtime are not required.
+A native Windows desktop interface is available on `main`, written in Rust using Windows controls. It uses the supplied yellow-and-olive palette, SQLite usage history, a period selector defaulting to the last 24 hours, a live traffic chart, adapter selection, pause/resume, session reset, and a separate Windows application-usage table. It displays the connected Wi-Fi name and keeps measured history separate for each Wi-Fi name, with a selector for saved networks. Tauri and a browser runtime are not required.
 
 ```powershell
 cargo run --locked --offline --features desktop --bin datatrace-desktop
 ```
 
 For an optimized build, use `cargo build --release --locked --offline --features desktop --bin datatrace-desktop`. The executable is `target\release\datatrace-desktop.exe`, and the current portable copy is `dist\DataTrace.exe`. The earlier preview is preserved as `dist\legacy\DataTrace-preview.exe`. Build output is ignored by Git. See [DESKTOP.md](DESKTOP.md) for design, behaviour, and verification boundaries.
+
+The app continues recording in the notification area when minimized or closed. Restore it through the tray icon or by opening it again; Exit app stops recording. Run with `--background` to start hidden. The Windows installer and portable ZIP are in `dist\release`; the installer offers optional startup at sign-in. See [PACKAGING.md](PACKAGING.md) for building and validation.
 
 ## First milestone
 
